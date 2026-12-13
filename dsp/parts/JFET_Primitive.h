@@ -56,10 +56,14 @@ public:
         return sign * (sv + (1.0 - std::exp(-0.5 * excess)) * 2.0);
     }
 
-    // VCA gain (for FET Compressor): even harmonics during compression
-    inline double vcaNonlinearity(double x, double gain) const noexcept
+    // VCA gain (for FET Compressor). driveAmount pushes the modelled channel
+    // resistance independently from the detector threshold.
+    inline double vcaNonlinearity(double x, double gain,
+                                  double driveAmount = 0.0) const noexcept
     {
-        const double distortion = (1.0 - gain) * 0.1;
+        const double compressionDistortion = (1.0 - gain) * 0.1;
+        const double driveDistortion = std::clamp(driveAmount, 0.0, 1.0) * 0.12;
+        const double distortion = compressionDistortion + driveDistortion;
         // gain≈1.0 時はdistortionが実質0なので早期リターン（クリック防止）
         // NOTE: |x|<0.01 によるハード閾値は除去済み。
         //   旧コードで x=0.01 付近を信号が通過するたびに nl が不連続にオン/オフし、

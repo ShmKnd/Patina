@@ -1,6 +1,6 @@
 cmake_minimum_required(VERSION 3.16)
 project(Patina 
-    VERSION 1.1.0 
+    VERSION 1.1.1 
     LANGUAGES CXX
     DESCRIPTION "Standalone C++ Analog Modeling DSP Library"
 )

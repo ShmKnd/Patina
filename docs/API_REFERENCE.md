@@ -2135,6 +2135,7 @@ public:
     enum class Mode : int { Compress=0, Limit=1 };
     struct Params {
         float peakReduction=0.5, outputGain=0.5; int mode=0; float mix=1;
+        float releaseScale=1.0f;   // CdS release multiplier (1.0 = T4B default)
     };
     void prepare(int numChannels, double sampleRate);
     void prepare(const patina::ProcessSpec&);
@@ -2151,6 +2152,10 @@ public:
 | `outputGain` | 0.0–1.0 | Makeup gain |
 | `mode` | 0/1 | Compress=soft knee, Limit=hard knee |
 | `mix` | 0.0–1.0 | Dry/Wet parallel compression |
+| `releaseScale` | 0.1–4.0 | CdS release multiplier applied to the photocell release time; `1.0` is the T4B default |
+
+The detector state is exposed through `getDetectorState(ch)` for meters and
+UI-driven detector readouts.
 
 ---
 
@@ -2167,6 +2172,7 @@ public:
     struct Params {
         float inputGain=0.5, outputGain=0.5, attack=0.5, release=0.5;
         int ratio=0; float mix=1;
+        float driveDb=0.0f;        // JFET gain-cell drive, 0–18 dB
     };
     void prepare(int numChannels, double sampleRate);
     void prepare(const patina::ProcessSpec&);
@@ -2184,6 +2190,13 @@ public:
 | `attack` | 0.0–1.0 | Attack (20μs–800μs) |
 | `release` | 0.0–1.0 | Release (50ms–1100ms) |
 | `ratio` | 0–4 | 4:1, 8:1, 12:1, 20:1, All-Buttons |
+| `driveDb` | 0–18 dB | Drive into the JFET gain cell |
+
+The sidechain uses peak detection: the attack/release envelope already
+removes half-cycle ripple, and a fixed RMS pre-filter would dominate the
+fastest 20–800 µs attack settings. The soft knee is continuous across its
+whole width and the gain smoothing follows the selected attack time so that
+the modelled gain cell does not mask it.
 
 ---
 
@@ -2255,6 +2268,7 @@ public:
         float outputGain = 0.5f;    // Makeup gain 0.0–1.0
         float mix        = 1.0f;    // Dry/Wet 0.0–1.0
         int   kneeMode   = 0;       // 0=Soft knee, 1=Hard knee
+        float kneeDb     = 6.0f;    // Continuous knee width (soft knee), 0–18 dB
     };
     void prepare(const patina::ProcessSpec&);
     void reset();
@@ -2266,11 +2280,12 @@ public:
 | Parameter | Range | Description |
 |-----------|------|------|
 | `threshold` | 0.0–1.0 | Compression threshold (0=-40dBFS, 1=0dBFS) |
-| `ratio` | 0.0–1.0 | Compression ratio (0=1.5:1, 1=50:1) |
+| `ratio` | 0.0–1.0 | Compression ratio (0=1.5:1, 1=∞:1) |
 | `attack` | 0.0–1.0 | Attack (0=0.1ms, 1=80ms) — RC: R=100Ω~80kΩ, C=1μF |
 | `release` | 0.0–1.0 | Release (0=50ms, 1=1200ms) — RC: R=50kΩ~1.2MΩ, C=1μF |
 | `outputGain` | 0.0–1.0 | Makeup (0–12dB) |
-| `kneeMode` | 0–1 | 0=Soft knee (6dB), 1=Hard knee |
+| `kneeMode` | 0–1 | 0=Soft knee, 1=Hard knee |
+| `kneeDb` | 0–18 dB | Continuous knee width used by the soft-knee curve |
 
 ---
 

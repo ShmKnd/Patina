@@ -146,6 +146,27 @@ public:
         return (float)v;
     }
 
+    /** Apply an externally calculated linear gain through the variable-mu
+        push-pull and tube output stages, without advancing the detector. */
+    inline float processWithGain(int channel, float x, float linearGain,
+                                 const Params& params) noexcept
+    {
+        const size_t ch = (size_t)std::clamp(channel, 0, (int)chState.size() - 1);
+        const double inputGain = 1.0 + (double)params.inputGain * (double)params.inputGain * 15.0;
+        double v = (double)x * inputGain;
+        const double dry = v;
+        const double gain = std::clamp((double)linearGain, kMinGain, 1.0);
+        v *= gain;
+        v = gainTube.pushPullBalance(v);
+        v = outputTube.outputSaturate(v);
+        const double makeupGain = (double)params.outputGain * (double)params.outputGain * 4.0;
+        v *= makeupGain;
+        const double mix = std::clamp((double)params.mix, 0.0, 1.0);
+        v = dry * (1.0 - mix) * makeupGain + v * mix;
+        chState[ch].lastGainReduction = gain;
+        return (float)v;
+    }
+
     /** Process with external sidechain signal for envelope detection.
         Audio path uses x, detection uses scSignal. */
     inline float processWithSidechain(int channel, float x, float scSignal,

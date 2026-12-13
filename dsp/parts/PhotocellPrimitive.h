@@ -57,7 +57,7 @@ public:
     }
 
     // photocell processing: input level → attenuation (0=unity, high=large attenuation)
-    inline double process(double scLevel) noexcept
+    inline double process(double scLevel, double releaseScale = 1.0) noexcept
     {
         // EL panel brightness tracking
         double elAtt = msToAlpha(spec.elAttackMs);
@@ -78,6 +78,7 @@ public:
         double cdsAtt = msToAlpha(spec.cdsAttackMs);
         double releaseMs = spec.cdsReleaseMinMs
                          + historyAccum * (spec.cdsReleaseMaxMs - spec.cdsReleaseMinMs);
+        releaseMs *= std::clamp(releaseScale, 0.1, 4.0);
         double cdsRel = msToAlpha(releaseMs);
 
         if (elBrightness > cdsResistanceInv)
@@ -89,6 +90,10 @@ public:
     }
 
     const Spec& getSpec() const noexcept { return spec; }
+    double getUnclampedResponse() const noexcept
+    {
+        return std::max(0.0, cdsResistanceInv);
+    }
 
 private:
     inline double msToAlpha(double ms) const noexcept

@@ -27,7 +27,7 @@ through the C API or Rust safe wrapper in this pass.
 
 ## Rust Binding
 
-The Rust crate version is aligned with Patina 1.1.0.
+The Rust crate version is aligned with Patina 1.1.1.
 
 The Rust `ffi` module mirrors the current C API declarations, opaque handles,
 parameter structures, functions, and public enum constants. The safe wrapper

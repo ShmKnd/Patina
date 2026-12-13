@@ -274,3 +274,15 @@ TEST_CASE("VarMu: all 6 time constants are valid", "[VarMu]") {
         REQUIRE(gr < 0.0f);
     }
 }
+
+TEST_CASE("VarMu: external gain retains tube stages", "[VarMu]") {
+    VariableMuCompressor vm;
+    vm.prepare(1, kSR);
+    VariableMuCompressor::Params p;
+    p.inputGain = 0.0f;
+    p.outputGain = 0.5f;
+    p.mix = 1.0f;
+    const float out = vm.processWithGain(0, 0.25f, 0.5f, p);
+    REQUIRE(std::isfinite(out));
+    REQUIRE(vm.getGainReductionDb(0) == Approx(-6.0206f).margin(0.01f));
+}

@@ -4,8 +4,10 @@
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
 #include <cmath>
+#include <complex>
 #include <vector>
 #include "dsp/circuits/dynamics/FetCompressor.h"
+#include "dsp/core/Oversampler.h"
 #include "dsp/core/ProcessSpec.h"
 
 using Catch::Approx;
@@ -104,8 +106,6 @@ TEST_CASE("FET: All-Buttons mode applies extreme compression", "[FET]") {
 }
 
 TEST_CASE("FET: fast attack responds quickly", "[FET]") {
-    FetCompressor fc;
-    fc.prepare(1, kSR);
     FetCompressor::Params p;
     p.inputGain = 0.8f;
     p.outputGain = 0.5f;
@@ -114,15 +114,17 @@ TEST_CASE("FET: fast attack responds quickly", "[FET]") {
     p.ratio = 2;  // 12:1
     p.mix = 1.0f;
 
-    // Feed sudden transient
-    for (int i = 0; i < 200; ++i) {
-        float in = 0.9f;
-        fc.process(0, in, p);
-    }
+    const auto gainReductionAfter = [&](int samples) {
+        FetCompressor fc;
+        fc.prepare(1, kSR);
+        for (int i = 0; i < samples; ++i)
+            fc.process(0, 0.9f, p);
+        return fc.getGainReductionDb(0);
+    };
 
-    float gr = fc.getGainReductionDb(0);
-    // Fast attack should already have significant GR in 200 samples (~4.5ms)
-    REQUIRE(gr < -1.0f);
+    const float grAtFiveMs = gainReductionAfter(221);
+    const float steadyGr = gainReductionAfter(44100);
+    REQUIRE(grAtFiveMs <= steadyGr * 0.75f);
 }
 
 TEST_CASE("FET: input gain drives into compression", "[FET]") {
@@ -239,4 +241,156 @@ TEST_CASE("FET: multichannel independence", "[FET]") {
     float gr0 = fc.getGainReductionDb(0);
     float gr1 = fc.getGainReductionDb(1);
     REQUIRE(gr0 < gr1);
+}
+
+TEST_CASE("FET: external gain uses modelled gain cell", "[FET]") {
+    FetCompressor fc;
+    fc.prepare(2, kSR);
+    FetCompressor::Params p;
+    p.outputGain = 0.5f;
+    p.mix = 1.0f;
+    const float out = fc.processWithGain(1, 0.5f, 0.5f, p);
+    REQUIRE(std::isfinite(out));
+    REQUIRE(fc.getGainReductionDb(1) == Approx(-6.0206f).margin(0.01f));
+}
+
+TEST_CASE("FET: gain-cell drive adds colour without changing GR", "[FET][drive]") {
+    FetCompressor clean;
+    FetCompressor driven;
+    clean.prepare(1, 48000.0);
+    driven.prepare(1, 48000.0);
+
+    FetCompressor::Params cleanParams;
+    cleanParams.outputGain = 0.5f;
+    cleanParams.mix = 1.0f;
+    auto drivenParams = cleanParams;
+    drivenParams.driveDb = 18.0f;
+
+    double differenceEnergy = 0.0;
+    for (int i = 0; i < 4800; ++i)
+    {
+        const float input = 0.18f * std::sin(2.0 * M_PI * 1000.0 * i / 48000.0);
+        const float cleanOutput = clean.processWithGain(0, input, 0.5f, cleanParams);
+        const float drivenOutput = driven.processWithGain(0, input, 0.5f, drivenParams);
+        const double difference = (double)drivenOutput - (double)cleanOutput;
+        differenceEnergy += difference * difference;
+        REQUIRE(std::isfinite(drivenOutput));
+    }
+
+    REQUIRE(differenceEnergy > 1.0e-7);
+    REQUIRE(clean.getGainReductionDb(0) == Approx(driven.getGainReductionDb(0)).margin(1.0e-6f));
+}
+
+TEST_CASE("Oversampler: half-band latency matches impulse peak", "[oversampling]") {
+    constexpr int N = 512;
+    const auto verify = [](patina::OversamplingFactor factor, int expectedLatency) {
+        patina::Oversampler<float> oversampler;
+        oversampler.prepare(N, 1, factor, patina::FilterQuality::Medium);
+        patina::compat::AudioBuffer<float> buffer(1, N);
+        buffer.clear();
+        buffer.setSample(0, 0, 1.0f);
+        oversampler.process(buffer, N, [](auto&, int) noexcept {});
+
+        int peakIndex = 0;
+        for (int i = 1; i < N; ++i)
+            if (std::abs(buffer.getSample(0, i)) > std::abs(buffer.getSample(0, peakIndex)))
+                peakIndex = i;
+
+        REQUIRE(oversampler.getLatency() == expectedLatency);
+        REQUIRE(peakIndex == expectedLatency);
+    };
+
+    verify(patina::OversamplingFactor::x2, 45);
+    verify(patina::OversamplingFactor::x4, 68);
+    verify(patina::OversamplingFactor::x8, 80);
+    verify(patina::OversamplingFactor::x16, 85);
+}
+
+TEST_CASE("Oversampler: 2x half-band suppresses nonlinear aliasing", "[oversampling]") {
+    constexpr int N = 8192;
+    constexpr double sampleRate = 48000.0;
+    constexpr double inputFrequency = 18000.0;
+    constexpr double aliasFrequency = 12000.0;
+    patina::compat::AudioBuffer<float> native(1, N);
+    patina::compat::AudioBuffer<float> oversampled(1, N);
+
+    for (int i = 0; i < N; ++i)
+    {
+        const float input = 0.7f * std::sin(2.0 * M_PI * inputFrequency * i / sampleRate);
+        native.setSample(0, i, input * input);
+        oversampled.setSample(0, i, input);
+    }
+
+    patina::Oversampler<float> oversampler;
+    oversampler.prepare(N, 1, patina::OversamplingFactor::x2,
+                        patina::FilterQuality::Medium);
+    oversampler.process(oversampled, N, [](auto& buffer, int samples) noexcept {
+        auto* data = buffer.getWritePointer(0);
+        for (int i = 0; i < samples; ++i)
+            data[i] *= data[i];
+    });
+
+    const auto magnitudeAt = [](const float* data, int samples, double frequency) {
+        std::complex<double> sum {};
+        for (int i = 0; i < samples; ++i)
+        {
+            const double phase = -2.0 * M_PI * frequency * i / sampleRate;
+            sum += static_cast<double>(data[i])
+                 * std::complex<double>(std::cos(phase), std::sin(phase));
+        }
+        return 2.0 * std::abs(sum) / samples;
+    };
+
+    const int latency = oversampler.getLatency();
+    const int measuredSamples = N - latency;
+    const double nativeAlias = magnitudeAt(native.getReadPointer(0), measuredSamples,
+                                           aliasFrequency);
+    const double oversampledAlias = magnitudeAt(oversampled.getReadPointer(0) + latency,
+                                                measuredSamples, aliasFrequency);
+    REQUIRE(20.0 * std::log10(oversampledAlias / nativeAlias) < -68.0);
+}
+
+TEST_CASE("Oversampler: control channels can reset to unity", "[oversampling]") {
+    constexpr int N = 128;
+    for (const auto factor : { patina::OversamplingFactor::x2,
+                               patina::OversamplingFactor::x4 })
+    {
+        patina::Oversampler<float> oversampler;
+        oversampler.prepare(N, 2, factor, patina::FilterQuality::Medium);
+        oversampler.resetChannel(1, 1.0f);
+
+        patina::compat::AudioBuffer<float> buffer(2, N);
+        for (int i = 0; i < N; ++i)
+        {
+            buffer.setSample(0, i, 0.0f);
+            buffer.setSample(1, i, 1.0f);
+        }
+        oversampler.process(buffer, N, [](auto&, int) noexcept {});
+
+        for (int i = 0; i < N; ++i)
+        {
+            REQUIRE(buffer.getSample(0, i) == Approx(0.0f).margin(1.0e-7f));
+            REQUIRE(buffer.getSample(1, i) == Approx(1.0f).margin(1.0e-6f));
+        }
+    }
+}
+
+TEST_CASE("FET: soft knee is continuous at its upper boundary", "[FET]") {
+    const auto steadyGrAt = [](double inputDb) {
+        FetCompressor compressor;
+        compressor.prepare({ 48000.0, 512, 1 });
+        FetCompressor::Params params;
+        params.inputGain = 0.0f;
+        params.attack = 0.0f;
+        params.release = 0.5f;
+        params.ratio = 0;
+        const float sample = (float)std::pow(10.0, inputDb / 20.0);
+        for (int i = 0; i < 96000; ++i)
+            (void)compressor.process(0, sample, params);
+        return compressor.getGainReductionDb(0);
+    };
+
+    const float below = steadyGrAt(-18.05);
+    const float above = steadyGrAt(-17.95);
+    REQUIRE(std::abs(above - below) < 0.25f);
 }

@@ -22,6 +22,12 @@
 #include <algorithm>
 #include <functional>
 #include <cassert>
+#include <type_traits>
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 #include "AudioCompat.h"
 
 namespace patina {
@@ -157,6 +163,94 @@ public:
             return 0.0;
     }
 };
+
+// ============================================================================
+// SIMD convolution helpers
+// ============================================================================
+
+namespace detail {
+
+template<typename FloatType>
+inline FloatType dotProduct(const FloatType* samples, const FloatType* coefficients,
+                            int count) noexcept
+{
+    int i = 0;
+    FloatType result = FloatType(0);
+
+    if constexpr (std::is_same_v<FloatType, float>)
+    {
+#if defined(__ARM_NEON) || defined(__ARM_NEON__)
+        float32x4_t sum = vdupq_n_f32(0.0f);
+        for (; i + 4 <= count; i += 4)
+            sum = vmlaq_f32(sum, vld1q_f32(samples + i), vld1q_f32(coefficients + i));
+#if defined(__aarch64__)
+        result = vaddvq_f32(sum);
+#else
+        const float32x2_t pair = vadd_f32(vget_low_f32(sum), vget_high_f32(sum));
+        const float32x2_t reduced = vpadd_f32(pair, pair);
+        result = vget_lane_f32(reduced, 0);
+#endif
+#elif defined(__SSE2__)
+        __m128 sum = _mm_setzero_ps();
+        for (; i + 4 <= count; i += 4)
+            sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(samples + i),
+                                             _mm_loadu_ps(coefficients + i)));
+        alignas(16) float lanes[4];
+        _mm_store_ps(lanes, sum);
+        result = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+#endif
+    }
+
+    for (; i < count; ++i)
+        result += samples[i] * coefficients[i];
+    return result;
+}
+
+template<typename FloatType>
+class MirroredHistory
+{
+public:
+    void prepare(int samples)
+    {
+        size_ = std::max(1, samples);
+        data_.assign(static_cast<size_t>(size_ * 2), FloatType(0));
+        writePosition_ = 0;
+    }
+
+    void reset(FloatType value = FloatType(0)) noexcept
+    {
+        std::fill(data_.begin(), data_.end(), value);
+        writePosition_ = 0;
+    }
+
+    void push(FloatType sample) noexcept
+    {
+        data_[static_cast<size_t>(writePosition_)] = sample;
+        data_[static_cast<size_t>(writePosition_ + size_)] = sample;
+        if (++writePosition_ >= size_)
+            writePosition_ = 0;
+    }
+
+    FloatType delayed(int samples) const noexcept
+    {
+        const int delay = std::clamp(samples, 0, size_ - 1);
+        return data_[static_cast<size_t>(writePosition_ + size_ - 1 - delay)];
+    }
+
+    FloatType dotNewestFirst(const std::vector<FloatType>& reversedCoefficients) const noexcept
+    {
+        const int count = static_cast<int>(reversedCoefficients.size());
+        const auto* oldestSample = data_.data() + writePosition_ + size_ - count;
+        return dotProduct(oldestSample, reversedCoefficients.data(), count);
+    }
+
+private:
+    std::vector<FloatType> data_;
+    int size_ = 1;
+    int writePosition_ = 0;
+};
+
+} // namespace detail
 
 // ============================================================================
 // Polyphase FIR Filter for Efficient Resampling (Upsample)
@@ -328,220 +422,327 @@ enum class FilterQuality
     Ultra     // ~120 dB stopband attenuation, highest quality
 };
 
+namespace detail {
+
+inline double attenuationForQuality(FilterQuality quality) noexcept
+{
+    switch (quality)
+    {
+        case FilterQuality::Low:    return 48.0;
+        case FilterQuality::Medium: return 72.0;
+        case FilterQuality::High:   return 96.0;
+        case FilterQuality::Ultra:  return 120.0;
+    }
+    return 96.0;
+}
+
+inline std::vector<double> designHalfBand(FilterQuality quality)
+{
+    const double attenuation = attenuationForQuality(quality);
+    int taps = FIRDesigner::estimateFilterOrder(0.05, attenuation);
+
+    // 4m+1 taps puts the 0.5 centre coefficient in the even polyphase arm.
+    while ((taps - 1) % 4 != 0)
+        taps += 2;
+
+    auto coefficients = FIRDesigner::designLowpass(
+        0.25, taps, FIRDesigner::estimateKaiserBeta(attenuation));
+    const int centre = (taps - 1) / 2;
+
+    double oddSum = 0.0;
+    for (int i = 0; i < taps; ++i)
+    {
+        if (i == centre)
+            coefficients[static_cast<size_t>(i)] = 0.5;
+        else if ((i & 1) == 0)
+            coefficients[static_cast<size_t>(i)] = 0.0;
+        else
+            oddSum += coefficients[static_cast<size_t>(i)];
+    }
+
+    const double oddScale = oddSum != 0.0 ? 0.5 / oddSum : 1.0;
+    for (int i = 1; i < taps; i += 2)
+        coefficients[static_cast<size_t>(i)] *= oddScale;
+    return coefficients;
+}
+
+template<typename FloatType>
+class HalfBand2xStage
+{
+public:
+    void prepare(int numChannels, FilterQuality quality)
+    {
+        const auto coefficients = designHalfBand(quality);
+        const int taps = static_cast<int>(coefficients.size());
+        centreDelay_ = (taps - 1) / 4;
+        const int oddCount = (taps - 1) / 2;
+
+        std::vector<FloatType> interpolateNewest(static_cast<size_t>(oddCount));
+        std::vector<FloatType> decimateNewest(static_cast<size_t>(oddCount));
+        for (int i = 0; i < oddCount; ++i)
+        {
+            const auto coefficient = static_cast<FloatType>(coefficients[static_cast<size_t>(2 * i + 1)]);
+            interpolateNewest[static_cast<size_t>(i)] = FloatType(2) * coefficient;
+            decimateNewest[static_cast<size_t>(i)] = coefficient;
+        }
+        interpolateReversed_.assign(interpolateNewest.rbegin(), interpolateNewest.rend());
+        decimateReversed_.assign(decimateNewest.rbegin(), decimateNewest.rend());
+
+        channels_.resize(static_cast<size_t>(std::max(1, numChannels)));
+        for (auto& channel : channels_)
+        {
+            channel.upsample.prepare(oddCount);
+            channel.downsampleEven.prepare(oddCount);
+            channel.downsampleOdd.prepare(oddCount);
+        }
+        reset();
+    }
+
+    void reset() noexcept
+    {
+        for (auto& channel : channels_)
+        {
+            channel.upsample.reset();
+            channel.downsampleEven.reset();
+            channel.downsampleOdd.reset();
+        }
+    }
+
+    void resetChannel(int channel, FloatType value) noexcept
+    {
+        if (channel < 0 || channel >= static_cast<int>(channels_.size()))
+            return;
+        auto& state = channels_[static_cast<size_t>(channel)];
+        state.upsample.reset(value);
+        state.downsampleEven.reset(value);
+        state.downsampleOdd.reset(value);
+    }
+
+    void upsample(const compat::AudioBuffer<FloatType>& input,
+                  compat::AudioBuffer<FloatType>& output,
+                  int numInputSamples) noexcept
+    {
+        const int channels = std::min(input.getNumChannels(), output.getNumChannels());
+        for (int ch = 0; ch < channels; ++ch)
+        {
+            const auto* source = input.getReadPointer(ch);
+            auto* destination = output.getWritePointer(ch);
+            auto& history = channels_[static_cast<size_t>(ch)].upsample;
+            for (int i = 0; i < numInputSamples; ++i)
+            {
+                history.push(source[i]);
+                destination[2 * i] = history.delayed(centreDelay_);
+                destination[2 * i + 1] = history.dotNewestFirst(interpolateReversed_);
+            }
+        }
+    }
+
+    void downsample(const compat::AudioBuffer<FloatType>& input,
+                    compat::AudioBuffer<FloatType>& output,
+                    int numOutputSamples) noexcept
+    {
+        const int channels = std::min(input.getNumChannels(), output.getNumChannels());
+        for (int ch = 0; ch < channels; ++ch)
+        {
+            const auto* source = input.getReadPointer(ch);
+            auto* destination = output.getWritePointer(ch);
+            auto& state = channels_[static_cast<size_t>(ch)];
+            for (int i = 0; i < numOutputSamples; ++i)
+            {
+                state.downsampleEven.push(source[2 * i]);
+                state.downsampleOdd.push(source[2 * i + 1]);
+                destination[i] = state.downsampleEven.dotNewestFirst(decimateReversed_)
+                               + FloatType(0.5) * state.downsampleOdd.delayed(centreDelay_);
+            }
+        }
+    }
+
+    // Decimation emits after the odd sample in each pair, which advances the
+    // base-rate impulse peak by one sample relative to the FIR group delay.
+    int getRoundTripLatency() const noexcept { return centreDelay_ * 2 - 1; }
+
+private:
+    struct ChannelState
+    {
+        MirroredHistory<FloatType> upsample;
+        MirroredHistory<FloatType> downsampleEven;
+        MirroredHistory<FloatType> downsampleOdd;
+    };
+
+    std::vector<ChannelState> channels_;
+    std::vector<FloatType> interpolateReversed_;
+    std::vector<FloatType> decimateReversed_;
+    int centreDelay_ = 0;
+};
+
+} // namespace detail
+
 template<typename FloatType = float>
 class Oversampler
 {
 public:
     Oversampler() = default;
-    
-    // Initialize oversampler
-    // maxBlockSize: maximum number of input samples per process call
-    // numChannels: number of audio channels
-    // factor: oversampling factor (2x, 4x, etc.)
-    // quality: filter quality (affects latency and CPU)
-    void prepare(int maxBlockSize, 
-                 int numChannels, 
+
+    // A 2x half-band stage is the common building block. 4x is two stages,
+    // while 8x and 16x reuse the same path for API compatibility.
+    void prepare(int maxBlockSize,
+                 int numChannels,
                  OversamplingFactor factor = OversamplingFactor::x2,
                  FilterQuality quality = FilterQuality::High) noexcept
     {
         factor_ = static_cast<int>(factor);
-        numChannels_ = numChannels;
-        maxBlockSize_ = maxBlockSize;
-        
+        numChannels_ = std::max(1, numChannels);
+        maxBlockSize_ = std::max(1, maxBlockSize);
+        stages_.clear();
+        intermediateBuffers_.clear();
+        latency_ = 0;
+
         if (factor_ <= 1)
         {
             factor_ = 1;
-            latency_ = 0;
+            oversampledBuffer_.setSize(numChannels_, maxBlockSize_);
             return;
         }
-        
-        // Design anti-aliasing filter
-        // Cutoff at 0.5/factor with some transition band
-        const double cutoffNormalized = 0.48 / factor_;  // Slightly below Nyquist/factor
-        const double transitionWidth = 0.05 / factor_;
-        
-        double attenuationDb;
-        switch (quality)
+
+        int remaining = factor_;
+        while (remaining > 1 && (remaining & 1) == 0)
         {
-            case FilterQuality::Low:    attenuationDb = 48.0;  break;
-            case FilterQuality::Medium: attenuationDb = 72.0;  break;
-            case FilterQuality::High:   attenuationDb = 96.0;  break;
-            case FilterQuality::Ultra:  attenuationDb = 120.0; break;
-            default:                    attenuationDb = 96.0;  break;
+            stages_.emplace_back();
+            stages_.back().prepare(numChannels_, quality);
+            remaining /= 2;
         }
-        
-        const int filterOrder = FIRDesigner::estimateFilterOrder(transitionWidth, attenuationDb);
-        const double beta = FIRDesigner::estimateKaiserBeta(attenuationDb);
-        
-        filterCoeffs_ = FIRDesigner::designLowpass(cutoffNormalized, filterOrder, beta);
-        
-        // Scale coefficients for upsampling (compensate for zero-stuffing)
-        std::vector<double> scaledCoeffs = filterCoeffs_;
-        for (auto& c : scaledCoeffs)
-            c *= factor_;
-        
-        // Initialize polyphase filters for each channel
-        upsampleFilters_.resize(static_cast<size_t>(numChannels));
-        downsampleFilters_.resize(static_cast<size_t>(numChannels));
-        
-        for (int ch = 0; ch < numChannels; ++ch)
+        if (remaining != 1)
         {
-            upsampleFilters_[static_cast<size_t>(ch)].initialize(scaledCoeffs, factor_);
-            downsampleFilters_[static_cast<size_t>(ch)].initialize(filterCoeffs_, factor_);
+            factor_ = 1;
+            stages_.clear();
+            oversampledBuffer_.setSize(numChannels_, maxBlockSize_);
+            return;
         }
-        
-        // Calculate latency (group delay)
-        // For linear phase FIR: (N-1)/2 samples at the higher rate, then /factor for base rate
-        latency_ = (filterOrder - 1) / 2 / factor_;
-        
-        // Allocate oversampled buffer
-        oversampledBuffer_.setSize(numChannels, maxBlockSize * factor_);
+
+        int stageSamples = maxBlockSize_;
+        double latency = 0.0;
+        double stageRate = 1.0;
+        for (size_t i = 0; i < stages_.size(); ++i)
+        {
+            stageSamples *= 2;
+            latency += static_cast<double>(stages_[i].getRoundTripLatency()) / stageRate;
+            stageRate *= 2.0;
+            if (i + 1 < stages_.size())
+            {
+                intermediateBuffers_.emplace_back();
+                intermediateBuffers_.back().setSize(numChannels_, stageSamples);
+            }
+        }
+        latency_ = static_cast<int>(std::lround(latency));
+        if (stages_.size() >= 3)
+            ++latency_; // accumulated decimation phase for the legacy 8x/16x API
+        oversampledBuffer_.setSize(numChannels_, maxBlockSize_ * factor_);
+        reset();
     }
-    
+
     void reset() noexcept
     {
-        for (auto& f : upsampleFilters_)
-            f.reset();
-        for (auto& f : downsampleFilters_)
-            f.reset();
-        
+        for (auto& stage : stages_)
+            stage.reset();
+        for (auto& buffer : intermediateBuffers_)
+            buffer.clear();
         oversampledBuffer_.clear();
     }
-    
-    // Get pointer to oversampled buffer for processing
+
+    // Control streams such as gain envelopes often have a neutral value other
+    // than zero. Priming those channels avoids a startup ramp without changing
+    // the reset behaviour of ordinary audio channels.
+    void resetChannel(int channel, FloatType value) noexcept
+    {
+        if (channel < 0 || channel >= numChannels_)
+            return;
+        for (auto& stage : stages_)
+            stage.resetChannel(channel, value);
+        for (auto& buffer : intermediateBuffers_)
+            std::fill_n(buffer.getWritePointer(channel), buffer.getNumSamples(), value);
+        std::fill_n(oversampledBuffer_.getWritePointer(channel),
+                    oversampledBuffer_.getNumSamples(), value);
+    }
+
     compat::AudioBuffer<FloatType>& getOversampledBuffer() noexcept
     {
         return oversampledBuffer_;
     }
-    
-    // Get oversampling factor
+
     int getFactor() const noexcept { return factor_; }
-    
-    // Get latency in base-rate samples
     int getLatency() const noexcept { return latency_; }
-    
-    // Upsample input block
-    // After calling this, process the oversampled data in getOversampledBuffer()
-    // Returns the number of oversampled samples
+
     int upsample(const compat::AudioBuffer<FloatType>& input, int numSamples) noexcept
     {
         if (factor_ <= 1)
         {
-            // No oversampling - just copy
-            for (int ch = 0; ch < numChannels_; ++ch)
-            {
-                const FloatType* src = input.getReadPointer(ch);
-                FloatType* dst = oversampledBuffer_.getWritePointer(ch);
-                if (src && dst)
-                {
-                    for (int i = 0; i < numSamples; ++i)
-                        dst[i] = src[i];
-                }
-            }
+            copyBuffer(input, oversampledBuffer_, numSamples);
             return numSamples;
         }
-        
-        const int oversampledLength = numSamples * factor_;
-        
-        for (int ch = 0; ch < numChannels_; ++ch)
+
+        const compat::AudioBuffer<FloatType>* source = &input;
+        int currentSamples = numSamples;
+        for (size_t i = 0; i < stages_.size(); ++i)
         {
-            const FloatType* src = input.getReadPointer(ch);
-            FloatType* dst = oversampledBuffer_.getWritePointer(ch);
-            
-            if (!src || !dst)
-                continue;
-            
-            auto& filter = upsampleFilters_[static_cast<size_t>(ch)];
-            
-            int outIdx = 0;
-            for (int i = 0; i < numSamples; ++i)
-            {
-                // Push input sample to polyphase filter
-                filter.push(src[i]);
-                
-                // Generate factor_ output samples per input sample
-                for (int p = 0; p < factor_; ++p)
-                {
-                    dst[outIdx++] = filter.computePhase(p);
-                }
-            }
+            auto& destination = i + 1 == stages_.size()
+                ? oversampledBuffer_ : intermediateBuffers_[i];
+            stages_[i].upsample(*source, destination, currentSamples);
+            currentSamples *= 2;
+            source = &destination;
         }
-        
-        return oversampledLength;
+        return currentSamples;
     }
-    
-    // Downsample oversampled buffer back to original rate
+
     void downsample(compat::AudioBuffer<FloatType>& output, int numOutputSamples) noexcept
     {
         if (factor_ <= 1)
         {
-            // No oversampling - just copy
-            for (int ch = 0; ch < numChannels_; ++ch)
-            {
-                const FloatType* src = oversampledBuffer_.getReadPointer(ch);
-                FloatType* dst = output.getWritePointer(ch);
-                if (src && dst)
-                {
-                    for (int i = 0; i < numOutputSamples; ++i)
-                        dst[i] = src[i];
-                }
-            }
+            copyBuffer(oversampledBuffer_, output, numOutputSamples);
             return;
         }
-        
-        for (int ch = 0; ch < numChannels_; ++ch)
+
+        const compat::AudioBuffer<FloatType>* source = &oversampledBuffer_;
+        for (int i = static_cast<int>(stages_.size()) - 1; i >= 0; --i)
         {
-            const FloatType* src = oversampledBuffer_.getReadPointer(ch);
-            FloatType* dst = output.getWritePointer(ch);
-            
-            if (!src || !dst)
-                continue;
-            
-            auto& decimator = downsampleFilters_[static_cast<size_t>(ch)];
-            int outIdx = 0;
-            const int totalIn = numOutputSamples * factor_;
-            for (int i = 0; i < totalIn && outIdx < numOutputSamples; ++i)
-            {
-                if (decimator.push(src[i]))
-                    dst[outIdx++] = decimator.compute();
-            }
+            const int outputSamples = numOutputSamples * (1 << i);
+            auto& destination = i == 0 ? output : intermediateBuffers_[static_cast<size_t>(i - 1)];
+            stages_[static_cast<size_t>(i)].downsample(*source, destination, outputSamples);
+            source = &destination;
         }
     }
-    
-    // Convenience method: process with a lambda/callback
-    // The callback receives the oversampled buffer and oversampled sample count
+
     template<typename ProcessFunc>
-    void process(compat::AudioBuffer<FloatType>& buffer, 
-                 int numSamples, 
+    void process(compat::AudioBuffer<FloatType>& buffer,
+                 int numSamples,
                  ProcessFunc&& processFunc) noexcept
     {
         if (factor_ <= 1)
         {
-            // No oversampling - process directly
             processFunc(buffer, numSamples);
             return;
         }
-        
-        // Upsample
+
         const int oversampledSamples = upsample(buffer, numSamples);
-        
-        // Process at oversampled rate
         processFunc(oversampledBuffer_, oversampledSamples);
-        
-        // Downsample
         downsample(buffer, numSamples);
     }
-    
+
 private:
+    void copyBuffer(const compat::AudioBuffer<FloatType>& source,
+                    compat::AudioBuffer<FloatType>& destination,
+                    int samples) noexcept
+    {
+        const int channels = std::min(source.getNumChannels(), destination.getNumChannels());
+        for (int ch = 0; ch < channels; ++ch)
+            std::copy_n(source.getReadPointer(ch), samples, destination.getWritePointer(ch));
+    }
+
     int factor_ = 1;
     int numChannels_ = 0;
     int maxBlockSize_ = 0;
     int latency_ = 0;
-    
-    std::vector<double> filterCoeffs_;
-    std::vector<PolyphaseFilter<FloatType>> upsampleFilters_;
-    std::vector<FIRDecimator<FloatType>> downsampleFilters_;
-    
+    std::vector<detail::HalfBand2xStage<FloatType>> stages_;
+    std::vector<compat::AudioBuffer<FloatType>> intermediateBuffers_;
     compat::AudioBuffer<FloatType> oversampledBuffer_;
 };
 
@@ -593,13 +794,16 @@ public:
         }
         
         // Calculate total latency
-        totalLatency_ = 0;
-        int latencyMultiplier = 1;
+        double totalLatency = 0.0;
+        double stageRate = 1.0;
         for (auto& stage : stages_)
         {
-            totalLatency_ += stage.getLatency() * latencyMultiplier;
-            latencyMultiplier *= 2;
+            totalLatency += static_cast<double>(stage.getLatency()) / stageRate;
+            stageRate *= 2.0;
         }
+        totalLatency_ = static_cast<int>(std::lround(totalLatency));
+        if (stages_.size() >= 3)
+            ++totalLatency_;
     }
     
     void reset() noexcept

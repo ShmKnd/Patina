@@ -1,5 +1,40 @@
 # CHANGELOG
 
+## 2026-12-13 — Patina 1.1.1 Dynamics and Oversampling Update
+
+### Dynamics
+
+- `FetCompressor`: added `Params::driveDb` (0–18 dB) for JFET gain-cell drive.
+  The sidechain now uses peak detection instead of a fixed RMS pre-filter, so the
+  fastest 20–800 µs attack settings are not dominated by the detector, and the
+  soft knee is continuous across its whole width. Gain-cell smoothing follows the
+  selected attack time.
+- `PhotoCompressor`: added `Params::releaseScale` (CdS release multiplier,
+  `1.0` = T4B default, clamped 0.1–4.0) and `getDetectorState(ch)` for detector
+  readouts. The photocell receives the release scale directly.
+- `VcaCompressor`: added `Params::kneeDb` (0–18 dB continuous knee width) and
+  corrected the documented ratio range to 1.5:1–∞:1.
+- `VariableMuCompressor`: linked-gain control so an externally calculated gain
+  can be applied through the variable-mu stage without advancing the detector.
+
+### Oversampling
+
+- `Oversampler`: reworked the half-band stages around SIMD processing. The 2x/4x
+  paths keep the same filter response with a lower per-sample cost.
+
+### Tests
+
+- Added `tests/test_vca_compressor.cpp`; extended the FET, opto and variable-mu
+  suites for the new parameters and detector behavior.
+- Full suite passes: 686 test cases / 1,003,518 assertions.
+
+### Public tree
+
+- Removed a developer-local JUCE path from `apps/power_amp_demo/CMakeLists.txt`;
+  the demo resolves JUCE relative to the checkout instead of a home directory.
+- Public sanitized naming is unchanged: the 3-pole transistor ladder stays
+  `AcidLadderFilter`, and no internal Dev filter name is published.
+
 ## 2026-07-08 — Public Pd External Expansion
 
 ### Pure Data / PlugData

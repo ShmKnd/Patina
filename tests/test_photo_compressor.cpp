@@ -133,6 +133,27 @@ TEST_CASE("Photo: memory effect slows release over time", "[Photo]") {
     REQUIRE(grLongBurst < grShortBurst);
 }
 
+TEST_CASE("Photo: release scale preserves memory shape while changing recovery time", "[Photo]") {
+    const auto releaseGr = [](float releaseScale) {
+        PhotoCompressor pc;
+        pc.prepare(1, kSR);
+        PhotoCompressor::Params p;
+        p.peakReduction = 0.8f;
+        p.mode = 0;
+        p.releaseScale = releaseScale;
+
+        for (int i = 0; i < 88200; ++i) {
+            const float in = 0.8f * std::sin(2.0 * M_PI * 440.0 * i / kSR);
+            pc.process(0, in, p);
+        }
+        for (int i = 0; i < 88200; ++i)
+            pc.process(0, 0.0f, p);
+        return pc.getGainReductionDb(0);
+    };
+
+    REQUIRE(releaseGr(0.4f) > releaseGr(1.0f));
+}
+
 TEST_CASE("Photo: dry/wet mix works", "[Photo]") {
     PhotoCompressor pc;
     pc.prepare(1, kSR);
@@ -233,4 +254,25 @@ TEST_CASE("Photo: multichannel independence", "[Photo]") {
     float gr0 = pc.getGainReductionDb(0);
     float gr1 = pc.getGainReductionDb(1);
     REQUIRE(gr0 < gr1);  // ch0 should have more GR
+}
+
+TEST_CASE("Photo: external gain retains tube output stage", "[Photo]") {
+    PhotoCompressor pc;
+    pc.prepare(1, kSR);
+    PhotoCompressor::Params p;
+    p.outputGain = 0.5f;
+    p.mix = 1.0f;
+    const float out = pc.processWithGain(0, 0.25f, 0.5f, p);
+    REQUIRE(std::isfinite(out));
+    REQUIRE(pc.getGainReductionDb(0) == Approx(-6.0206f).margin(0.01f));
+}
+
+TEST_CASE("Photo: detector state remains available above the attenuation clamp", "[Photo]") {
+    PhotoCompressor pc;
+    pc.prepare(1, kSR);
+    PhotoCompressor::Params p;
+    p.peakReduction = 1.0f;
+    for (int i = 0; i < 44100; ++i)
+        pc.process(0, 2.0f, p);
+    REQUIRE(pc.getDetectorState(0) > 1.0f);
 }

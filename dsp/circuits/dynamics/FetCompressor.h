@@ -35,6 +35,7 @@ public:
         float release    = 0.5f;    // release 0.0–1.0 → 50ms–1100ms
         int   ratio      = 0;       // 0=4:1, 1=8:1, 2=12:1, 3=20:1, 4=All
         float mix        = 1.0f;    // Dry/Wet
+        float driveDb    = 0.0f;    // JFET gain-cell drive, 0–18 dB
     };
 
     FetCompressor() noexcept
@@ -82,13 +83,11 @@ public:
             1.0 + (double)params.inputGain * (double)params.inputGain * 39.0);
         const double dry = (double)x;
 
-        // === Sidechain: 元信号ベースの RMS 検波 ===
-        // 検波は元信号 (dry) に対して行う。inputGain増幅後の信号を使わないことで、
-        // sens ノブによる検波感度の過敏反応を防ぐ。
-        const double absV     = std::abs(dry);
-        const double rmsAlpha = 1.0 - std::exp(-1.0 / (sampleRate * 0.010));  // τ = 10ms
-        st.rmsState += rmsAlpha * (absV * absV - st.rmsState);
-        const double scLevel  = std::sqrt(std::max(st.rmsState, 1e-20));
+        // === Sidechain: peak detection ===
+        // The following attack/release envelope already prevents half-cycle
+        // ripple. A fixed RMS pre-filter would dominate the 20-800 us attack
+        // control and make the fastest settings respond several milliseconds late.
+        const double scLevel = std::abs(dry);
 
         // attack/release time constants (quadratic scale)
         const double attMs  = kAttackMinMs
@@ -131,12 +130,12 @@ public:
                 const double knee = kSoftKneeDb;
                 if (overDb < knee)
                 {
-                    double halfOver = overDb / knee;
-                    gainDb = -(overDb * halfOver * (1.0 - 1.0 / ratio)) * 0.5;
+                    gainDb = -(1.0 - 1.0 / ratio) * overDb * overDb / (2.0 * knee);
                 }
                 else
                 {
-                    gainDb = -(overDb * (1.0 - 1.0 / ratio));
+                    // Continue from the knee endpoint without a gain jump.
+                    gainDb = -(1.0 - 1.0 / ratio) * (overDb - knee * 0.5);
                 }
             }
         }
@@ -144,35 +143,29 @@ public:
         double gain = std::pow(10.0, gainDb / 20.0);
         gain = std::clamp(gain, kMinGain, 1.0);
 
-        // Gain smoothing — τ = 5ms (sample-rate dependent)
-        const double kGainSmoothAlpha = 1.0 - std::exp(-1.0 / (sampleRate * 0.005));
-        st.smoothedGain += kGainSmoothAlpha * (gain - st.smoothedGain);
+        // Keep the modelled gain cell stable without masking the selected attack.
+        const double gainSmoothMs = std::clamp(attMs * 0.25, 0.02, 0.2);
+        const double gainSmoothAlpha = msToAlpha(gainSmoothMs);
+        st.smoothedGain += gainSmoothAlpha * (gain - st.smoothedGain);
         gain = st.smoothedGain;
 
-        // === JFET VCA: ゲイン適用 + 非線形性 ===
-        // 元信号に直接 gain を適用（inputGain増幅→除算サイクル廃止）
-        double v = dry * gain;
-        v = jfet.vcaNonlinearity(v, gain);
+        const double v = processGainCell(st, dry, gain, params, 1.0);
 
-        // === Output transformer coloration (light core saturation, per-channel) ===
-        {
-            static constexpr double kSatLevel = 2.0;
-            st.xfmrCoreSatState += (v - st.xfmrCoreSatState) * 0.001;
-            if (std::abs(st.xfmrCoreSatState) > kSatLevel)
-            {
-                double amt = (std::abs(st.xfmrCoreSatState) - kSatLevel) * 0.2;
-                v -= (st.xfmrCoreSatState > 0.0 ? amt : -amt);
-            }
-        }
+        st.lastGainReduction = gain;
+        return (float)v;
+    }
 
-        // === Makeup gain ===
-        const double makeupGain = (double)params.outputGain * (double)params.outputGain * 4.0;
-        v *= makeupGain;
-
-        // === Dry/Wet ===
-        const double mix = std::clamp((double)params.mix, 0.0, 1.0);
-        v = dry * (1.0 - mix) * makeupGain + v * mix;
-
+    /** Apply an externally calculated linear gain through the modelled JFET
+        gain cell and output transformer, without running the detector. */
+    inline float processWithGain(int channel, float x, float linearGain,
+                                 const Params& params,
+                                 double processingRateScale = 1.0) noexcept
+    {
+        const size_t ch = (size_t)std::clamp(channel, 0, (int)chState.size() - 1);
+        auto& st = chState[ch];
+        const double gain = std::clamp((double)linearGain, kMinGain, 1.0);
+        const double v = processGainCell(st, (double)x, gain, params,
+                                         std::max(1.0, processingRateScale));
         st.lastGainReduction = gain;
         return (float)v;
     }
@@ -199,9 +192,9 @@ private:
     // Attack range: 10ms–60ms — EBS MultiComp 準拠
     // ベース楽器向け: 80Hz 半周期 6.25ms より十分長いためAM変調ノイズが発生しない。
     // Comp ノブでレシオと同時に制御: comp高い→アタック速い(10ms)、comp低い→遅い(60ms)
-    static constexpr double kAttackMinMs  = 10.0;
-    static constexpr double kAttackMaxMs  = 60.0;
-    static constexpr double kReleaseMinMs = 100.0;
+    static constexpr double kAttackMinMs  = 0.02;
+    static constexpr double kAttackMaxMs  = 0.8;
+    static constexpr double kReleaseMinMs = 50.0;
     static constexpr double kReleaseMaxMs = 1100.0;
     static constexpr double kMinGain      = 0.001;
 
@@ -225,11 +218,34 @@ private:
     struct ChannelState
     {
         double envelope          = 0.0;
-        double rmsState          = 0.0;   // 短時間RMS（サイドチェーン平滑化用）— LF信号の半周期追跡によるゲイン変調を防ぐ
         double xfmrCoreSatState  = 0.0;   // 出力トランス磁気飽和状態（per-channel）— ステレオ独立モデリング
         double lastGainReduction = 1.0;
         double smoothedGain      = 1.0;   // prevents click on attack/release transients
     };
+
+    double processGainCell(ChannelState& state, double dry, double gain,
+                           const Params& params, double processingRateScale) noexcept
+    {
+        const double driveDb = std::clamp((double)params.driveDb, 0.0, 18.0);
+        const double driveAmount = driveDb / 18.0;
+        const double driveGain = std::pow(10.0, driveDb / 20.0);
+        double v = jfet.vcaNonlinearity(dry * driveGain * gain, gain, driveAmount);
+
+        static constexpr double kSatLevel = 2.0;
+        const double transformerAlpha = 1.0
+            - std::pow(1.0 - 0.001, 1.0 / processingRateScale);
+        state.xfmrCoreSatState += (v - state.xfmrCoreSatState) * transformerAlpha;
+        if (std::abs(state.xfmrCoreSatState) > kSatLevel)
+        {
+            const double amount = (std::abs(state.xfmrCoreSatState) - kSatLevel) * 0.2;
+            v -= state.xfmrCoreSatState > 0.0 ? amount : -amount;
+        }
+        v /= driveGain;
+
+        const double makeupGain = (double)params.outputGain * (double)params.outputGain * 4.0;
+        const double mix = std::clamp((double)params.mix, 0.0, 1.0);
+        return dry * (1.0 - mix) * makeupGain + v * makeupGain * mix;
+    }
 
     inline double msToAlpha(double ms) const noexcept
     {

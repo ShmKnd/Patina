@@ -39,6 +39,7 @@ public:
         float outputGain = 0.5f;    // Makeup gain 0.0–1.0
         float mix        = 1.0f;    // Dry/Wet
         int   kneeMode   = 0;       // 0=soft knee, 1=hard knee
+        float kneeDb     = 6.0f;    // Continuous knee width, 0–18 dB
     };
 
     VcaCompressor() noexcept
@@ -114,30 +115,16 @@ public:
 
         // === Gain reduction calculation ===
         double gainDb = 0.0;
-        if (envDb > threshDb)
+        const double overDb = envDb - threshDb;
+        const double kneeDb = std::clamp((double)params.kneeDb, 0.0, 18.0);
+        const double slope = 1.0 - 1.0 / ratioVal;
+        if (kneeDb > 0.0 && overDb > -0.5 * kneeDb && overDb < 0.5 * kneeDb)
         {
-            const double overDb = envDb - threshDb;
-
-            if (params.kneeMode == 0)
-            {
-                // soft knee (6dB width)
-                constexpr double kKneeDb = 6.0;
-                if (overDb < kKneeDb)
-                {
-                    const double halfOver = overDb / kKneeDb;
-                    gainDb = -(overDb * halfOver * (1.0 - 1.0 / ratioVal)) * 0.5;
-                }
-                else
-                {
-                    gainDb = -(overDb * (1.0 - 1.0 / ratioVal));
-                }
-            }
-            else
-            {
-                // hard knee
-                gainDb = -(overDb * (1.0 - 1.0 / ratioVal));
-            }
+            const double kneePosition = overDb + 0.5 * kneeDb;
+            gainDb = -slope * kneePosition * kneePosition / (2.0 * kneeDb);
         }
+        else if (overDb >= 0.5 * kneeDb)
+            gainDb = -overDb * slope;
 
         double gain = std::pow(10.0, gainDb / 20.0);
         gain = std::clamp(gain, kMinGain, 1.0);
@@ -158,6 +145,24 @@ public:
         v = dry * (1.0 - mix) * makeupGain + v * mix;
 
         st.lastGainReduction = st.smoothedGain;
+        return (float)v;
+    }
+
+    /** Apply an externally calculated linear gain through the Blackmer VCA,
+        without advancing the detector. */
+    inline float processWithGain(int channel, float x, float linearGain,
+                                 const Params& params) noexcept
+    {
+        const size_t ch = (size_t)std::clamp(channel, 0, (int)chState.size() - 1);
+        auto& st = chState[ch];
+        const double dry = (double)x;
+        const double gain = std::clamp((double)linearGain, kMinGain, 1.0);
+        double v = vca.applyGain(dry, gain);
+        const double makeupGain = (double)params.outputGain * (double)params.outputGain * 4.0;
+        v *= makeupGain;
+        const double mix = std::clamp((double)params.mix, 0.0, 1.0);
+        v = dry * (1.0 - mix) * makeupGain + v * mix;
+        st.lastGainReduction = gain;
         return (float)v;
     }
 
@@ -193,23 +198,16 @@ public:
         const double envDb = 20.0 * std::log10(std::max(rmsLevel, 1e-10));
 
         double gainDb = 0.0;
-        if (envDb > threshDb)
+        const double overDb = envDb - threshDb;
+        const double kneeDb = std::clamp((double)params.kneeDb, 0.0, 18.0);
+        const double slope = 1.0 - 1.0 / ratioVal;
+        if (kneeDb > 0.0 && overDb > -0.5 * kneeDb && overDb < 0.5 * kneeDb)
         {
-            const double overDb = envDb - threshDb;
-            if (params.kneeMode == 0)
-            {
-                constexpr double kKneeDb = 6.0;
-                if (overDb < kKneeDb)
-                {
-                    const double halfOver = overDb / kKneeDb;
-                    gainDb = -(overDb * halfOver * (1.0 - 1.0 / ratioVal)) * 0.5;
-                }
-                else
-                    gainDb = -(overDb * (1.0 - 1.0 / ratioVal));
-            }
-            else
-                gainDb = -(overDb * (1.0 - 1.0 / ratioVal));
+            const double kneePosition = overDb + 0.5 * kneeDb;
+            gainDb = -slope * kneePosition * kneePosition / (2.0 * kneeDb);
         }
+        else if (overDb >= 0.5 * kneeDb)
+            gainDb = -overDb * slope;
 
         double gain = std::pow(10.0, gainDb / 20.0);
         gain = std::clamp(gain, kMinGain, 1.0);

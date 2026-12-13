@@ -62,6 +62,7 @@ add_executable(Patina_tests
     test_photo_compressor.cpp
     test_fet_compressor.cpp
     test_variable_mu_compressor.cpp
+    test_vca_compressor.cpp
     test_parts_primitives.cpp
     test_drive_engine.cpp
     test_reverb_engine.cpp
